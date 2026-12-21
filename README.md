@@ -92,6 +92,26 @@ Use audio capture and assistance with the knowledge and permission of the people
 
 ## Development and checks
 
+Run the same checks used for pull requests:
+
+```sh
+bash scripts/check.sh
+```
+
+The required **macOS checks** GitHub Actions job runs the offline regression
+suite, checks shell/Python syntax and the app plist, then builds and verifies the
+signed release bundle. It runs for every pull request targeting `main`, including
+documentation changes, and for pushes to `main`. It needs no API token, model
+download, audio permissions, or running Ollama server. The hardware-dependent
+local latency integration test remains opt-in.
+
+`main` requires a pull request and a passing **macOS checks** result against an
+up-to-date base branch before merging. This applies to administrators too;
+approvals from another collaborator are not required. Force pushes and branch
+deletion are disabled. Keep the required job name stable when editing CI.
+
+For individual development steps:
+
 ```sh
 CLANG_MODULE_CACHE_PATH="$PWD/.build/clang-cache" swift test --disable-sandbox --build-system native --cache-path "$PWD/.build/cache"
 bash scripts/build-app.sh

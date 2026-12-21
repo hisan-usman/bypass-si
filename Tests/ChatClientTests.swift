@@ -2,6 +2,35 @@ import XCTest
 @testable import ResearchOverlay
 
 final class ChatClientTests: XCTestCase {
+    func testBlankModelIDsAreRejectedForEveryProvider() {
+        for provider in ModelProvider.allCases {
+            for model in ["", " \n\t "] {
+                XCTAssertThrowsError(try ChatClient.request(provider: provider, token: "test-token", model: model, messages: []))
+            }
+        }
+    }
+
+    func testCloudRequestPreservesConversationAndDoesNotLeakLocalOptions() throws {
+        let messages = [
+            ChatMessage(role: "system", content: "Explain clearly."),
+            ChatMessage(role: "user", content: "Find ∫ x² dx.\nShow \"essential\" steps."),
+            ChatMessage(role: "assistant", content: "x³ / 3 + C")
+        ]
+        let request = try ChatClient.request(provider: .huggingFace, token: " test-token\n", model: " some/model ", messages: messages, profile: .reasoning)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+        XCTAssertEqual(body["model"] as? String, "some/model")
+        XCTAssertEqual(body["messages"] as? [[String: String]], messages.map { ["role": $0.role, "content": $0.content] })
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer test-token")
+        XCTAssertNil(body["think"])
+        XCTAssertNil(body["keep_alive"])
+        XCTAssertNil(body["options"])
+        XCTAssertFalse(String(decoding: try XCTUnwrap(request.httpBody), as: UTF8.self).contains("test-token"))
+    }
+
+    func testMixedThinkingAndAnswerEventPreservesVisibleAnswer() throws {
+        XCTAssertEqual(try ChatClient.localEvent(from: #"{"message":{"thinking":"private reasoning","content":"The answer is 4."},"done":false}"#), .text("The answer is 4."))
+    }
+
     func testReasoningChunksAreProgressNotAnswers() throws {
         XCTAssertEqual(try ChatClient.localEvent(from: #"{"message":{"thinking":"internal work","content":""},"done":false}"#), .thinking)
         XCTAssertNil(try ChatClient.localDelta(from: #"{"message":{"thinking":"internal work","content":""},"done":false}"#))
