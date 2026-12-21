@@ -11,7 +11,15 @@ import SwiftUI
     @Published var busy = false
     @Published var status = "Ready"
     private var generation: Task<Void, Never>?
-    // AUDIO_STATE
+    @Published var listening = false
+    @Published var audioStarting = false
+    @Published var transcript = ""
+    @Published var autoSubmit = false
+    private let audio = AudioTranscriber()
+    private var debounce: Task<Void, Never>?
+    private var lastSubmittedTranscript = ""
+    private var audioSession = UUID()
+
     func send(_ input: String? = nil) {
         let question = (input ?? prompt).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !question.isEmpty, !busy else { return }
@@ -37,7 +45,62 @@ import SwiftUI
         }
     }
     func cancel() { generation?.cancel() }
-    // AUDIO_METHODS
+    func toggleAudio() async {
+        guard !audioStarting else { return }
+        if listening { await stopAudio(); return }
+        audioStarting = true
+        transcript = ""
+        lastSubmittedTranscript = ""
+        let session = UUID()
+        audioSession = session
+        audio.onText = { [weak self] text, final in
+            Task { @MainActor in
+                guard let self, self.audioSession == session else { return }
+                self.transcript = text
+                self.debounce?.cancel()
+                if self.autoSubmit && final && !self.busy && text != self.lastSubmittedTranscript && !text.isEmpty {
+                    self.lastSubmittedTranscript = text
+                    self.send(text)
+                } else if self.autoSubmit && !final {
+                    self.debounce = Task {
+                        do { try await Task.sleep(nanoseconds: 2_000_000_000) }
+                        catch { return }
+                        guard self.listening, self.autoSubmit, !self.busy,
+                              text != self.lastSubmittedTranscript, !text.isEmpty else { return }
+                        self.lastSubmittedTranscript = text
+                        self.send(text)
+                    }
+                }
+                if final {
+                    self.status = "Transcription segment finished. Restart audio for the next segment."
+                    await self.stopAudio()
+                }
+            }
+        }
+        audio.onError = { [weak self] message in
+            Task { @MainActor in
+                guard let self, self.audioSession == session else { return }
+                self.status = "Audio: \(message)"
+                await self.stopAudio()
+            }
+        }
+        do {
+            try await audio.start()
+            listening = true
+            status = "Listening to system audio · on-device English transcription"
+        } catch { status = "Audio: \(error.localizedDescription)" }
+        audioStarting = false
+    }
+
+    private func stopAudio() async {
+        audioSession = UUID()
+        listening = false
+        debounce?.cancel()
+        await audio.stop()
+    }
+
+    func cancelDebounce() { debounce?.cancel() }
+
 }
 
 struct LabView: View {
@@ -69,10 +132,20 @@ struct LabView: View {
                 Button("Send question") { state.send() }.keyboardShortcut(.return, modifiers: .command).disabled(state.busy)
                 Button("Stop response") { state.cancel() }.disabled(!state.busy)
             }
-            // AUDIO_CONTROLS
+            Divider()
+            audioControls
         }.padding(10)
     }
-    // AUDIO_VIEW
+    private var audioControls: some View {
+        VStack(alignment: .leading) {
+            Button(state.listening ? "Stop audio" : "Start system audio") { Task { await state.toggleAudio() } }.disabled(state.audioStarting)
+            Toggle("Auto-submit after pause", isOn: $state.autoSubmit).onChange(of: state.autoSubmit) { _, value in if !value { state.cancelDebounce() } }
+            Text(state.transcript.isEmpty ? "Transcript will appear here." : state.transcript).textSelection(.enabled).frame(maxHeight: 80)
+            Button("Use transcript as question") { state.prompt = state.transcript }
+            Text("Captures all system audio; English recognition stays on this Mac. Submitted text uses the selected provider.").font(.caption)
+        }
+    }
+
     private var settings: some View {
         Form {
             Toggle("Demo mode", isOn: $state.demo)

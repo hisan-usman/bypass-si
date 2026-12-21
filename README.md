@@ -3,3 +3,7 @@
 A native macOS assistant with streamed local Ollama or optional Hugging Face chat. Requires macOS 14+ and Xcode command-line tools. Credentials and conversation stay in memory.
 
 Build with `bash scripts/build-app.sh`. Open `dist/Research Overlay.app`. Start a local Ollama server at `127.0.0.1:11434` or configure a Hugging Face token/model. Demo mode uses a labeled synthetic reply.
+
+## Audio
+
+Start/stop system audio and transcribe short English segments on-device. Grant Screen & System Audio Recording and Speech Recognition permissions. Auto-submit after a pause is optional.
