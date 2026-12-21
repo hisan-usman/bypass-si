@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleName</key><string>Research Overlay</string>
-<key>CFBundleDisplayName</key><string>Research Overlay</string>
+<key>CFBundleName</key><string>Bypass</string>
+<key>CFBundleDisplayName</key><string>Bypass</string>
 <key>CFBundleIdentifier</key><string>org.assessmentresearch.overlay</string>
 <key>CFBundleExecutable</key><string>ResearchOverlay</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.3.0</string>
-<key>CFBundleVersion</key><string>3</string>
+<key>CFBundleShortVersionString</key><string>0.3.1</string>
+<key>CFBundleVersion</key><string>4</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSSpeechRecognitionUsageDescription</key><string>Transcribe practice meeting audio on this Mac for assessment-security research.</string>

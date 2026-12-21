@@ -29,7 +29,7 @@ final class AssistantPanel: NSPanel {
             window = panel
         }
         window.isReleasedWhenClosed = false
-        window.title = "Research Overlay"
+        window.title = "Bypass — local AI assistant"
         window.level = floating ? .floating : .normal
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.sharingType = exclusion ? .none : .readOnly

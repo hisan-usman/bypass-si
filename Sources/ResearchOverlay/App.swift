@@ -254,8 +254,8 @@ struct LabView: View {
             HStack {
                 Image(systemName: "waveform.path.ecg.rectangle").font(.title)
                 VStack(alignment: .leading) {
-                    Text("Research Overlay").font(.title2.bold())
-                    Text("macOS AI assistant").foregroundStyle(.secondary)
+                    Text("Bypass").font(.title2.bold())
+                    Text("Local AI for meetings, conversations & study").foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Hide") { state.onHideWindow?() }
