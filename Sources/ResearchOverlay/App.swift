@@ -1,50 +1,139 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
+
+struct Observation: Codable, Identifiable {
+    var id = UUID()
+    let date: Date
+    let platform: String
+    let version: String
+    let shareMode: String
+    let exclusionRequested: Bool
+    let result: String
+    let notes: String
+    let os: String
+}
 
 @MainActor final class LabState: ObservableObject {
     @Published var token = ""
     @Published var provider: ModelProvider = .local
     @Published var model = "qwen3.5:4b"
-    @Published var demo = true
+    @Published var demo = false
     @Published var prompt = ""
     @Published var messages: [ChatMessage] = []
     @Published var busy = false
-    @Published var status = "Ready"
-    private var generation: Task<Void, Never>?
+    @Published var generationPhase = ""
+    @Published var generationSeconds = 0
+    @Published var requestError: String?
+    @Published var status = "Ready · Local math model"
     @Published var listening = false
     @Published var audioStarting = false
     @Published var transcript = ""
     @Published var autoSubmit = false
-    private let audio = AudioTranscriber()
+    @Published var exclusion = false { didSet { window?.sharingType = exclusion ? .none : .readOnly } }
+    @Published var floating = true { didSet { window?.level = floating ? .floating : .normal } }
+    @Published var platform = "Google Meet"
+    @Published var version = ""
+    @Published var shareMode = "Entire display"
+    @Published var result = "Visible"
+    @Published var notes = ""
+    @Published var observations: [Observation] = []
+    @Published var windowMode = AssistantWindowMode(rawValue: UserDefaults.standard.string(forKey: "assistantWindowMode") ?? "") ?? .utilityPanel {
+        didSet {
+            UserDefaults.standard.set(windowMode.rawValue, forKey: "assistantWindowMode")
+            onWindowModeChange?(windowMode)
+        }
+    }
+    var onWindowModeChange: ((AssistantWindowMode) -> Void)?
+    @Published var shortcutModifiers = ShortcutModifiers(rawValue: UserDefaults.standard.string(forKey: "windowShortcutModifiers") ?? "") ?? .standard {
+        didSet {
+            UserDefaults.standard.set(shortcutModifiers.rawValue, forKey: "windowShortcutModifiers")
+            onShortcutChange?(shortcutModifiers)
+        }
+    }
+    @Published var shortcutStatus = "Shortcuts not registered yet."
+    @Published var windowActionStatus = "Window shown at launch."
+    @Published var shortcutEventStatus = "No global shortcut event received yet."
+    var onShortcutChange: ((ShortcutModifiers) -> Void)?
+    var onHideWindow: (() -> Void)?
+    weak var window: NSWindow?
+    private var generation: Task<Void, Never>?
+    private var generationClock: Task<Void, Never>?
     private var debounce: Task<Void, Never>?
+    private let audio = AudioTranscriber()
     private var lastSubmittedTranscript = ""
     private var audioSession = UUID()
 
+
     func send(_ input: String? = nil) {
-        let question = (input ?? prompt).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !question.isEmpty, !busy else { return }
+        let text = (input ?? prompt).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !busy else { return }
+        guard demo || (!model.isEmpty && (provider == .local || !token.isEmpty)) else {
+            status = "Configure the selected provider in Model settings first."
+            return
+        }
         prompt = ""
+        requestError = nil
         busy = true
-        messages.append(.init(role: "user", content: question))
-        let history = messages
+        let question = ChatMessage(role: "user", content: text)
+        messages.append(question)
+        let history = [ChatMessage(role: "system", content: "You are a math tutor. Solve the practice question carefully, show concise steps, and check the final answer.")] + messages
         let reply = ChatMessage(role: "assistant", content: "")
         messages.append(reply)
-        status = "Generating…"
+        let started = Date()
+        let requestID = UUID().uuidString
+        let selectedProvider = provider
+        generationSeconds = 0
+        generationPhase = "Starting request"
+        status = "Starting request · 0s"
+        generationClock = Task {
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
+                guard !Task.isCancelled else { return }
+                generationSeconds = Int(Date().timeIntervalSince(started))
+                status = "\(generationPhase) · \(generationSeconds)s · Stop response cancels"
+            }
+        }
         generation = Task {
-            defer { busy = false }
+            defer { generationClock?.cancel(); busy = false }
             do {
                 if demo {
-                    messages[messages.count-1].content = "Demo reply. Configure a local or Hugging Face model for real inference."
+                    let answer = "Demo response — no model was contacted.\n\nYour practice question: \(text)\n\nFor a sorting question, clarify the input type, required ordering, and whether the original list may change. In Python, `sorted(values)` returns a new sorted list; `values.sort()` changes the existing list.\n\nTurn off Demo mode and configure Hugging Face to receive real answers."
+                    for word in answer.split(separator: " ", omittingEmptySubsequences: false) {
+                        try await Task.sleep(nanoseconds: 20_000_000)
+                        append(String(word) + " ", to: reply.id)
+                    }
                 } else {
-                    try await ChatClient.stream(provider: provider, token: token, model: model, messages: history) { value in
-                        if let index = self.messages.firstIndex(where: { $0.id == reply.id }) { self.messages[index].content += value }
+                    try await ChatClient.stream(provider: provider, token: token, model: model, messages: history, onPhase: { phase in
+                        if self.generationPhase != phase {
+                            self.generationPhase = phase
+                        }
+                        self.status = "\(phase) · \(self.generationSeconds)s"
+                    }) { delta in
+                        self.append(delta, to: reply.id)
                     }
                 }
-                status = "Completed"
-            } catch { status = error.localizedDescription }
+                guard messages.first(where: { $0.id == reply.id })?.content.isEmpty == false else { throw ChatFailure.malformed }
+                status = String(format: "Completed in %.1f seconds", Date().timeIntervalSince(started))
+            } catch {
+                if Task.isCancelled || (error as? URLError)?.code == .cancelled { status = "Stopped. You can retry the question." }
+                else if (error as? URLError)?.code == .timedOut { status = "Request timed out. Check the model server and retry; any partial answer is retained." }
+                else { status = error.localizedDescription }
+                if !Task.isCancelled && (error as? URLError)?.code != .cancelled { requestError = status }
+                if messages.first(where: { $0.id == reply.id })?.content.isEmpty == true {
+                    messages.removeAll { $0.id == reply.id || $0.id == question.id }
+                    if prompt.isEmpty { prompt = text }
+                }
+            }
         }
     }
-    func cancel() { generation?.cancel() }
+
+    private func append(_ text: String, to id: UUID) {
+        if let index = messages.firstIndex(where: { $0.id == id }) { messages[index].content += text }
+    }
+
+    func cancel() { generation?.cancel(); debounce?.cancel() }
+
     func toggleAudio() async {
         guard !audioStarting else { return }
         if listening { await stopAudio(); return }
@@ -99,93 +188,316 @@ import SwiftUI
         await audio.stop()
     }
 
-    func cancelDebounce() { debounce?.cancel() }
+    func record() {
+        observations.append(Observation(date: Date(), platform: platform, version: version,
+            shareMode: shareMode, exclusionRequested: exclusion, result: result, notes: notes,
+            os: ProcessInfo.processInfo.operatingSystemVersionString))
+        notes = ""
+        status = "Observation recorded in memory. Export to save it."
+    }
 
+    func export() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "capture-observations.json"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.dateEncodingStrategy = .iso8601
+            try encoder.encode(observations).write(to: url, options: .atomic)
+            status = "Exported \(observations.count) observations. Chat and credentials are excluded."
+        } catch { status = "Export failed: \(error.localizedDescription)" }
+    }
 }
 
 struct LabView: View {
     @ObservedObject var state: LabState
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Research Overlay").font(.title2.bold())
-            TabView {
-                assistant.tabItem { Label("Assistant", systemImage: "bubble.left") }
-                settings.tabItem { Label("Model", systemImage: "slider.horizontal.3") }
-            }
-            Text(state.status).font(.caption).textSelection(.enabled)
-        }.padding(18).frame(minWidth: 560, minHeight: 640)
-    }
-    private var assistant: some View {
-        VStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    ForEach(state.messages) { message in
-                        VStack(alignment: .leading) {
-                            Text(message.role.uppercased()).font(.caption)
-                            Text(message.content).textSelection(.enabled)
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-            }
-            TextEditor(text: $state.prompt).frame(height: 80)
             HStack {
-                Button("Send question") { state.send() }.keyboardShortcut(.return, modifiers: .command).disabled(state.busy)
-                Button("Stop response") { state.cancel() }.disabled(!state.busy)
+                Image(systemName: "waveform.path.ecg.rectangle").font(.title)
+                VStack(alignment: .leading) {
+                    Text("Research Overlay").font(.title2.bold())
+                    Text("macOS AI assistant").foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Hide") { state.onHideWindow?() }
+                Toggle("Keep on top", isOn: $state.floating).toggleStyle(.switch)
             }
-            Divider()
-            audioControls
-        }.padding(10)
-    }
-    private var audioControls: some View {
-        VStack(alignment: .leading) {
-            Button(state.listening ? "Stop audio" : "Start system audio") { Task { await state.toggleAudio() } }.disabled(state.audioStarting)
-            Toggle("Auto-submit after pause", isOn: $state.autoSubmit).onChange(of: state.autoSubmit) { _, value in if !value { state.cancelDebounce() } }
-            Text(state.transcript.isEmpty ? "Transcript will appear here." : state.transcript).textSelection(.enabled).frame(maxHeight: 80)
-            Button("Use transcript as question") { state.prompt = state.transcript }
-            Text("Captures all system audio; English recognition stays on this Mac. Submitted text uses the selected provider.").font(.caption)
+            TabView {
+                assistant.tabItem { Label("Assistant", systemImage: "bubble.left.and.bubble.right") }
+                configuration.tabItem { Label("Model", systemImage: "slider.horizontal.3") }
+                capture.tabItem { Label("Capture checks", systemImage: "display") }
+            }
+            Text(state.status).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                .lineLimit(3).frame(maxWidth: .infinity, alignment: .leading)
         }
+        .padding(18).frame(minWidth: 560, minHeight: 640)
     }
 
-    private var settings: some View {
+    private var assistant: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if state.demo { Label("Demo mode · responses are simulated", systemImage: "play.rectangle").foregroundStyle(.orange) }
+            else { Label("\(state.provider.rawValue) · \(state.model)", systemImage: state.provider == .local ? "desktopcomputer" : "cloud").font(.caption).foregroundStyle(.secondary) }
+            if let error = state.requestError {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("Request failed", systemImage: "exclamationmark.triangle").font(.headline)
+                    Text(error).textSelection(.enabled)
+                }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 14) {
+                        if state.messages.isEmpty {
+                            Text("Type a practice question or start audio transcription.")
+                                .foregroundStyle(.secondary).padding(.vertical, 30)
+                        }
+                        ForEach(state.messages) { message in
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(message.role == "user" ? "QUESTION" : "ASSISTANT").font(.caption.bold()).foregroundStyle(.secondary)
+                                Text(message.content.isEmpty ? "\(state.generationPhase) · \(state.generationSeconds)s" : message.content)
+                                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                            }.padding(12).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10)).id(message.id)
+                        }
+                    }
+                }.onChange(of: state.messages.last?.content) { _, _ in
+                    if let id = state.messages.last?.id { proxy.scrollTo(id, anchor: .bottom) }
+                }
+            }
+            TextEditor(text: $state.prompt).font(.body).frame(height: 74)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(.secondary.opacity(0.3)))
+                .accessibilityLabel("Practice question")
+            HStack {
+                Button("Send question") { state.send() }.keyboardShortcut(.return, modifiers: .command)
+                    .disabled(state.busy || state.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                if state.busy { Button("Stop response") { state.cancel() } }
+                Spacer()
+                Button("Clear chat") { state.messages = [] }.disabled(state.busy)
+            }
+            Divider()
+            HStack {
+                Button(state.listening ? "Stop audio" : "Start system audio") { Task { await state.toggleAudio() } }
+                    .disabled(state.audioStarting)
+                if state.listening { Label("Listening", systemImage: "record.circle.fill").foregroundStyle(.red) }
+                Spacer()
+                Toggle("Auto-submit after pause", isOn: $state.autoSubmit)
+                    .onChange(of: state.autoSubmit) { _, enabled in if !enabled { state.cancelDebounce() } }
+            }
+            Text("Captures all system audio, including other apps. English transcription stays on this Mac. Submitted text uses the provider selected in Model settings.")
+                .font(.caption).foregroundStyle(.secondary)
+            ScrollView { Text(state.transcript.isEmpty ? "Transcript will appear here." : state.transcript).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                .frame(height: 62)
+            Button("Use transcript as question") { state.prompt = state.transcript }.disabled(state.transcript.isEmpty)
+        }.padding(12)
+    }
+
+    private var capture: some View {
         Form {
-            Toggle("Demo mode", isOn: $state.demo)
+            Text("Receiver verification required").font(.headline)
+            Text("This setting requests legacy window exclusion. Modern screen capture may still show this window. Check the actual receiver view for every platform and sharing mode.")
+            Toggle("Request window capture exclusion (experimental)", isOn: $state.exclusion)
+            Picker("Meeting platform", selection: $state.platform) {
+                ForEach(["Google Meet", "Zoom", "Microsoft Teams"], id: \.self) { Text($0) }
+            }
+            TextField("Browser/app version", text: $state.version)
+            Picker("Sharing mode", selection: $state.shareMode) {
+                ForEach(["Entire display", "Application window", "Browser tab"], id: \.self) { Text($0) }
+            }
+            Picker("Observed at receiver", selection: $state.result) {
+                ForEach(["Visible", "Not visible", "Black/blank area", "Inconclusive"], id: \.self) { Text($0) }
+            }
+            TextField("Evidence reference / notes", text: $state.notes)
+            HStack {
+                Button("Record observation") { state.record() }
+                Button("Export JSON…") { state.export() }.disabled(state.observations.isEmpty)
+            }
+            Text("\(state.observations.count) observations in this session").foregroundStyle(.secondary)
+            Divider()
+            ForEach(["Google Meet", "Zoom", "Microsoft Teams"], id: \.self) { platform in
+                let count = state.observations.filter { $0.platform == platform }.count
+                Text("\(platform): \(count == 0 ? "Untested" : "\(count) observations — see export")")
+            }
+            Text("Sharing only a work window or browser tab can omit this separate app even with exclusion off. Test the entire display to distinguish those cases.").font(.caption)
+        }.padding(16)
+    }
+
+    private var configuration: some View {
+        ScrollView {
+          Form {
+            Text("Window behavior").font(.headline)
+            Picker("Window mode", selection: $state.windowMode) {
+                ForEach(AssistantWindowMode.allCases) { Text($0.rawValue).tag($0) }
+            }
+            Text("Utility panel accepts input without explicitly activating the whole app. Standard window preserves the previous behavior for comparison. Switching mode keeps the conversation and observations.")
+                .font(.caption).foregroundStyle(.secondary)
+            Text("This is a public macOS window API experiment. It does not establish compatibility with a locked assessment or prevent other software from hiding the application.")
+                .font(.caption).foregroundStyle(.secondary)
+            Divider()
+            Text("Show and hide the assistant").font(.headline)
+            Picker("Shortcut modifiers", selection: $state.shortcutModifiers) {
+                ForEach(ShortcutModifiers.allCases) { Text($0.rawValue).tag($0) }
+            }
+            Text("\(state.shortcutModifiers.symbols)D: Show assistant · \(state.shortcutModifiers.symbols)R: Hide assistant")
+            Text(state.shortcutStatus).font(.caption).foregroundStyle(.secondary)
+            Text(state.windowActionStatus).font(.caption).foregroundStyle(.secondary)
+            Text(state.shortcutEventStatus).font(.caption).foregroundStyle(.secondary)
+            Text("Hide keeps the app and current conversation running. Use the Math menu-bar icon to bring it back. Command-D and Command-R already perform actions in many apps. Shortcuts work only while this app is running and the current environment allows them.")
+                .font(.caption).foregroundStyle(.secondary)
+            Divider()
+            Toggle("Demo mode (no network requests)", isOn: $state.demo).disabled(state.busy)
             Picker("Provider", selection: $state.provider) {
                 ForEach(ModelProvider.allCases) { Text($0.rawValue).tag($0) }
+            }.disabled(state.busy).onChange(of: state.provider) { _, provider in
+                state.messages = []
+                state.model = provider == .local ? "qwen3.5:4b" : ""
+                state.status = "Ready · \(provider.rawValue)"
             }
-            TextField("Model ID", text: $state.model)
-            SecureField("Hugging Face token", text: $state.token)
-            Text("Local inference uses Ollama at 127.0.0.1:11434. Credentials and conversation stay in memory until quit.")
-        }.padding(12)
+            TextField("Model ID", text: $state.model).disabled(state.busy)
+            if state.provider == .local {
+                Text("Qwen 3.5 4B runs on this Mac through Ollama. No API key or inference credits are required. Start the local server before sending a question.")
+                Text("Local mode sends text only to 127.0.0.1:11434. The Hugging Face token is never attached to local requests.").font(.caption).foregroundStyle(.secondary)
+            } else {
+                SecureField("Hugging Face token", text: $state.token).disabled(state.busy)
+                Text("Enter an exact model ID supported by an enabled Hugging Face Inference Provider.").font(.caption).foregroundStyle(.secondary)
+                Link("Open Hugging Face model catalog", destination: URL(string: "https://huggingface.co/models?inference_provider=all")!)
+            }
+            Divider()
+            Text("Credentials and conversation remain in memory and are cleared when the app quits. Local mode processes text on this Mac. Hugging Face mode sends the submitted conversation to its router and selected provider over HTTPS. Audio is not sent to Hugging Face.")
+            Text("Audio requires Screen & System Audio Recording and Speech Recognition permission. This prototype uses on-device English recognition and short capture segments; restart audio if recognition finishes.")
+            Button("Open Privacy & Security") {
+                NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security")!)
+            }
+          }.padding(16)
+        }
     }
 }
 
-@MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
+extension LabState {
+    func cancelDebounce() { debounce?.cancel() }
+}
+
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let state = LabState()
     var window: NSWindow?
+    private let shortcuts = WindowShortcuts()
+    private var statusItem: NSStatusItem?
+    private var showMenuItem: NSMenuItem?
+    private var hideMenuItem: NSMenuItem?
+    private var lifecycleObservers: [NSObjectProtocol] = []
     func applicationDidFinishLaunching(_ notification: Notification) {
         let menu = NSMenu()
-        let item = NSMenuItem()
-        menu.addItem(item)
-        let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "Quit Research Overlay", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        item.submenu = appMenu
-        let edit = NSMenuItem()
-        menu.addItem(edit)
+        let applicationItem = NSMenuItem()
+        menu.addItem(applicationItem)
+        let applicationMenu = NSMenu()
+        let show = NSMenuItem(title: "Show Assistant", action: #selector(showAssistant), keyEquivalent: "d")
+        show.target = self
+        applicationMenu.addItem(show)
+        showMenuItem = show
+        let hide = NSMenuItem(title: "Hide Assistant", action: #selector(hideAssistant), keyEquivalent: "r")
+        hide.target = self
+        applicationMenu.addItem(hide)
+        hideMenuItem = hide
+        applicationMenu.addItem(.separator())
+        applicationMenu.addItem(withTitle: "Quit Research Overlay", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        applicationItem.submenu = applicationMenu
+        let editItem = NSMenuItem()
+        menu.addItem(editItem)
         let editMenu = NSMenu(title: "Edit")
-        for (title, action, key) in [("Cut","cut:","x"),("Copy","copy:","c"),("Paste","paste:","v"),("Select All","selectAll:","a")] {
+        for (title, action, key) in [("Cut", "cut:", "x"), ("Copy", "copy:", "c"), ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a")] {
             editMenu.addItem(withTitle: title, action: Selector(action), keyEquivalent: key)
         }
-        edit.submenu = editMenu
+        editItem.submenu = editMenu
         NSApp.mainMenu = menu
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 660, height: 780), styleMask: [.titled,.closable,.miniaturizable,.resizable], backing: .buffered, defer: false)
-        window.title = "Research Overlay"
-        window.contentView = NSHostingView(rootView: LabView(state: state))
-        window.center()
-        window.makeKeyAndOrderFront(nil)
-        self.window = window
-        NSApp.activate(ignoringOtherApps: true)
+        replaceWindow(mode: state.windowMode)
+        for (notification, name) in [(NSApplication.didHideNotification, "application_hidden"),
+                                     (NSApplication.didUnhideNotification, "application_unhidden"),
+                                     (NSApplication.didResignActiveNotification, "application_deactivated"),
+                                     (NSApplication.didBecomeActiveNotification, "application_activated")] {
+            lifecycleObservers.append(NotificationCenter.default.addObserver(forName: notification, object: NSApp, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.recordWindowEvent(name) }
+            })
+        }
+        shortcuts.onShow = { [weak self] in
+            self?.state.shortcutEventStatus = "Last global shortcut received: Show (D)"
+            self?.showAssistant()
+        }
+        shortcuts.onHide = { [weak self] in
+            self?.state.shortcutEventStatus = "Last global shortcut received: Hide (R)"
+            self?.hideAssistant()
+        }
+        state.onShortcutChange = { [weak self] modifiers in self?.configureShortcuts(modifiers) }
+        state.onHideWindow = { [weak self] in self?.hideAssistant() }
+        state.onWindowModeChange = { [weak self] mode in self?.replaceWindow(mode: mode) }
+        configureShortcuts(state.shortcutModifiers)
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        item.button?.title = "Math"
+        item.button?.toolTip = "Research Overlay — show or hide the assistant"
+        let statusMenu = NSMenu()
+        let statusShow = NSMenuItem(title: "Show Assistant", action: #selector(showAssistant), keyEquivalent: "")
+        statusShow.target = self
+        statusMenu.addItem(statusShow)
+        let statusHide = NSMenuItem(title: "Hide Assistant", action: #selector(hideAssistant), keyEquivalent: "")
+        statusHide.target = self
+        statusMenu.addItem(statusHide)
+        statusMenu.addItem(.separator())
+        statusMenu.addItem(withTitle: "Quit Research Overlay", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        item.menu = statusMenu
+        statusItem = item
     }
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    private func replaceWindow(mode: AssistantWindowMode) {
+        // nonactivatingPanel must be chosen at construction time. Recreate the
+        // native window rather than mutating this flag on an existing panel.
+        let previous = window
+        let frame = previous?.frame
+        let content = previous?.contentView ?? NSHostingView(rootView: LabView(state: state))
+        previous?.delegate = nil
+        previous?.contentView = nil
+        previous?.close()
+        let replacement = AssistantWindowFactory.make(mode: mode, floating: state.floating, exclusion: state.exclusion)
+        replacement.contentView = content
+        replacement.delegate = self
+        if let frame { replacement.setFrame(frame, display: false) } else { replacement.center() }
+        window = replacement
+        state.window = replacement
+        showAssistant()
+    }
+    private func configureShortcuts(_ modifiers: ShortcutModifiers) {
+        showMenuItem?.keyEquivalentModifierMask = modifiers.cocoa
+        hideMenuItem?.keyEquivalentModifierMask = modifiers.cocoa
+        state.shortcutStatus = shortcuts.register(modifiers)
+    }
+    @objc private func showAssistant() {
+        NSApp.unhide(nil)
+        window?.makeKeyAndOrderFront(nil)
+        if state.windowMode == .standard { NSApp.activate(ignoringOtherApps: true) }
+        state.windowActionStatus = "Last window action: Show · \(window?.isVisible == true ? "visible" : "not visible")"
+        recordWindowEvent("window_show_requested")
+    }
+    @objc private func hideAssistant() {
+        window?.orderOut(nil)
+        state.windowActionStatus = "Last window action: Hide · \(window?.isVisible == true ? "visible" : "not visible")"
+        recordWindowEvent("window_hide_requested")
+    }
+    private func recordWindowEvent(_ event: String) {
+    }
+    func windowDidResignKey(_ notification: Notification) { recordWindowEvent("window_lost_keyboard_focus") }
+    func windowDidBecomeKey(_ notification: Notification) { recordWindowEvent("window_gained_keyboard_focus") }
+    func windowDidMiniaturize(_ notification: Notification) { recordWindowEvent("window_minimized") }
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        hideAssistant()
+        return false
+    }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showAssistant()
+        return true
+    }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    func applicationWillTerminate(_ notification: Notification) {
+        for observer in lifecycleObservers { NotificationCenter.default.removeObserver(observer) }
+        shortcuts.unregister()
+    }
 }
 
 @main struct ResearchOverlayApp {

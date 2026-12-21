@@ -7,3 +7,7 @@ Build with `bash scripts/build-app.sh`. Open `dist/Research Overlay.app`. Start 
 ## Audio
 
 Start/stop system audio and transcribe short English segments on-device. Grant Screen & System Audio Recording and Speech Recognition permissions. Auto-submit after a pause is optional.
+
+## Window controls
+
+Utility panel and Standard window modes, configurable D/R shortcuts, Keep on top, menu-bar recovery, and experimental capture checks are available. Capture exclusion is not guaranteed.
