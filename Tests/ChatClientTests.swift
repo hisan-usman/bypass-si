@@ -19,8 +19,20 @@ final class ChatClientTests: XCTestCase {
         XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
         let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
         XCTAssertEqual(body["model"] as? String, "qwen3.5:4b")
-        XCTAssertEqual(body["think"] as? Bool, true)
+        XCTAssertEqual(body["think"] as? Bool, false)
         XCTAssertFalse(String(decoding: try XCTUnwrap(request.httpBody), as: UTF8.self).contains("private-test-token"))
+    }
+    func testReasoningIsAnExplicitOptInAndBothModesRemainLocal() throws {
+        for profile in ResponseProfile.allCases {
+            let request = try ChatClient.request(provider: .local, token: "private-test-token", model: "qwen3.5:4b", messages: [], profile: profile)
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: Any])
+            XCTAssertEqual(body["think"] as? Bool, profile == .reasoning)
+            XCTAssertEqual(body["keep_alive"] as? String, "1h")
+            let options = try XCTUnwrap(body["options"] as? [String: Any])
+            XCTAssertEqual(options["num_predict"] as? Int, profile == .fast ? 768 : 4096)
+            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+            XCTAssertEqual(request.url?.host, "127.0.0.1")
+        }
     }
     func testLocalStreamHandlesContentCompletionAndErrors() throws {
         XCTAssertEqual(try ChatClient.localDelta(from: #"{"message":{"role":"assistant","content":"x = 6"},"done":false}"#), "x = 6")

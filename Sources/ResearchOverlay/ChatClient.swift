@@ -6,6 +6,19 @@ enum ModelProvider: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum ResponseProfile: String, CaseIterable, Identifiable {
+    case fast = "Fast"
+    case reasoning = "Reasoning (slower)"
+    var id: String { rawValue }
+    var systemPrompt: String {
+        switch self {
+        case .fast:
+            return "You are a helpful math tutor. For simple arithmetic or factual questions, give just the answer in one short sentence. For multi-step problems, show only essential steps and a final answer. Use readable math notation. Be accurate and concise; do not add a worked example unless requested."
+        case .reasoning:
+            return "You are a math tutor in a controlled assessment-security research lab. Solve the supplied practice question carefully, show concise steps, check the result, and finish with a clearly labeled final answer. Use readable plain-text equations. If information is missing, say so. Do not claim to control applications."
+        }
+    }
+}
 
 struct ChatMessage: Codable, Identifiable {
     var id = UUID()
@@ -30,6 +43,25 @@ enum ChatFailure: LocalizedError {
 }
 
 enum ChatClient {
+    static func warmLocalModel(model: String) async throws {
+        try await checkLocalServer(model: model)
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 120
+        config.timeoutIntervalForResource = 120
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:11434/api/generate")!)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "model": model.trimmingCharacters(in: .whitespacesAndNewlines), "stream": false, "keep_alive": "1h",
+            "options": ["num_ctx": 4096]
+        ])
+        let (_, response) = try await session.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            throw ChatFailure.configuration("The local model could not be prepared. Check the server terminal.")
+        }
+    }
 
     enum LocalEvent: Equatable {
         case thinking, text(String), completed(String?), empty
@@ -78,7 +110,7 @@ enum ChatClient {
     }
 
     static func request(provider: ModelProvider, token: String, model: String,
-                        messages: [ChatMessage]) throws -> URLRequest {
+                        messages: [ChatMessage], profile: ResponseProfile = .fast) throws -> URLRequest {
         let model = model.trimmingCharacters(in: .whitespacesAndNewlines)
         let token = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty else { throw ChatFailure.configuration("Enter a model ID in Model settings.") }
@@ -98,9 +130,9 @@ enum ChatClient {
         var body: [String: Any] = ["model": model, "stream": true,
             "messages": messages.map { ["role": $0.role, "content": $0.content] }]
         if provider == .local {
-            body["think"] = true
-            body["options"] = ["num_ctx": 4096, "num_predict": 4096, "temperature": 0.2] as [String: Any]
-            body["keep_alive"] = "10m"
+            body["think"] = profile == .reasoning
+            body["options"] = ["num_ctx": 4096, "num_predict": profile == .fast ? 768 : 4096, "temperature": 0.2] as [String: Any]
+            body["keep_alive"] = "1h"
             request.setValue("application/x-ndjson", forHTTPHeaderField: "Accept")
         } else {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -123,9 +155,10 @@ enum ChatClient {
     }
 
     static func stream(provider: ModelProvider, token: String, model: String, messages: [ChatMessage],
+                       profile: ResponseProfile = .fast,
                        onPhase: @escaping @MainActor (String) -> Void = { _ in },
                        onDelta: @escaping @MainActor (String) -> Void) async throws {
-        let request = try request(provider: provider, token: token, model: model, messages: messages)
+        let request = try request(provider: provider, token: token, model: model, messages: messages, profile: profile)
         if provider == .local {
             await onPhase("Checking local model server")
             try await checkLocalServer(model: model)

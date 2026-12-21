@@ -19,3 +19,7 @@ Native Markdown/common-math presentation preserves source answers and literal co
 ## Diagnostics
 
 Metadata-only lifecycle/request logs and optional compatibility observations are available. They do not log question, answer, audio, or credential content. Export observations before quit.
+
+## Fast inference
+
+Fast is the default; extended Reasoning remains optional. The launcher/app prepares the model and keeps it loaded for one hour after use. See docs/PERFORMANCE.md for measurements, benchmarks, and opt-in integration checks.

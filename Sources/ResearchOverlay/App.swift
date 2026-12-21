@@ -18,6 +18,11 @@ struct Observation: Codable, Identifiable {
     @Published var token = ""
     @Published var provider: ModelProvider = .local
     @Published var model = "qwen3.5:4b"
+    @Published var responseProfile = ResponseProfile(rawValue: UserDefaults.standard.string(forKey: "responseProfile") ?? "") ?? .fast {
+        didSet { UserDefaults.standard.set(responseProfile.rawValue, forKey: "responseProfile") }
+    }
+    @Published var warmingModel = false
+    @Published var localModelStatus = "Local model not prepared yet."
     @Published var demo = false
     @Published var prompt = ""
     @Published var messages: [ChatMessage] = []
@@ -60,15 +65,33 @@ struct Observation: Codable, Identifiable {
     weak var window: NSWindow?
     private var generation: Task<Void, Never>?
     private var generationClock: Task<Void, Never>?
+    private var warmup: Task<Void, Never>?
     private var debounce: Task<Void, Never>?
     private let audio = AudioTranscriber()
     private var lastSubmittedTranscript = ""
     private var audioSession = UUID()
 
+    func prepareLocalModel() {
+        guard provider == .local, !demo, !busy, !warmingModel else { return }
+        warmingModel = true
+        localModelStatus = "Preparing local model… first launch may take a few seconds."
+        let selectedModel = model
+        warmup = Task {
+            defer { warmingModel = false }
+            do {
+                let started = Date()
+                try await ChatClient.warmLocalModel(model: selectedModel)
+                localModelStatus = String(format: "Model prepared in %.1fs · kept loaded for 1 hour after use.", Date().timeIntervalSince(started))
+                DiagnosticLog.record("model_prepared", fields: ["seconds": Date().timeIntervalSince(started)])
+            } catch {
+                localModelStatus = error.localizedDescription
+            }
+        }
+    }
 
     func send(_ input: String? = nil) {
         let text = (input ?? prompt).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !busy else { return }
+        guard !text.isEmpty, !busy, !warmingModel else { return }
         guard demo || (!model.isEmpty && (provider == .local || !token.isEmpty)) else {
             status = "Configure the selected provider in Model settings first."
             return
@@ -78,16 +101,18 @@ struct Observation: Codable, Identifiable {
         busy = true
         let question = ChatMessage(role: "user", content: text)
         messages.append(question)
-        let history = [ChatMessage(role: "system", content: "You are a math tutor. Solve the practice question carefully, show concise steps, and check the final answer.")] + messages
+        let selectedProfile = responseProfile
+        let history = [ChatMessage(role: "system", content: selectedProfile.systemPrompt)] + messages
         let reply = ChatMessage(role: "assistant", content: "")
         messages.append(reply)
         let started = Date()
         let requestID = UUID().uuidString
         let selectedProvider = provider
+        var firstAnswerSeconds: TimeInterval?
         generationSeconds = 0
         generationPhase = "Starting request"
         status = "Starting request · 0s"
-        DiagnosticLog.record("request_started", fields: ["request_id": requestID, "provider": provider.rawValue])
+        DiagnosticLog.record("request_started", fields: ["request_id": requestID, "provider": provider.rawValue, "profile": selectedProfile.rawValue])
         generationClock = Task {
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
@@ -106,18 +131,23 @@ struct Observation: Codable, Identifiable {
                         append(String(word) + " ", to: reply.id)
                     }
                 } else {
-                    try await ChatClient.stream(provider: provider, token: token, model: model, messages: history, onPhase: { phase in
+                    try await ChatClient.stream(provider: provider, token: token, model: model, messages: history, profile: selectedProfile, onPhase: { phase in
                         if self.generationPhase != phase {
                             self.generationPhase = phase
                             DiagnosticLog.record("request_phase", fields: ["request_id": requestID, "phase": phase])
                         }
                         self.status = "\(phase) · \(self.generationSeconds)s"
                     }) { delta in
+                        if firstAnswerSeconds == nil, !delta.isEmpty {
+                            firstAnswerSeconds = Date().timeIntervalSince(started)
+                            DiagnosticLog.record("first_answer_received", fields: ["request_id": requestID, "seconds": firstAnswerSeconds!])
+                        }
                         self.append(delta, to: reply.id)
                     }
                 }
                 guard messages.first(where: { $0.id == reply.id })?.content.isEmpty == false else { throw ChatFailure.malformed }
-                status = String(format: "Completed in %.1f seconds", Date().timeIntervalSince(started))
+                status = String(format: "Completed in %.1fs · %@%@", Date().timeIntervalSince(started), demo ? "Demo" : selectedProfile.rawValue,
+                    firstAnswerSeconds.map { String(format: " · first text %.1fs", $0) } ?? "")
                 DiagnosticLog.record("request_completed", fields: ["request_id": requestID, "seconds": Date().timeIntervalSince(started)])
             } catch {
                 if Task.isCancelled || (error as? URLError)?.code == .cancelled { status = "Stopped. You can retry the question." }
@@ -153,14 +183,14 @@ struct Observation: Codable, Identifiable {
                 guard let self, self.audioSession == session else { return }
                 self.transcript = text
                 self.debounce?.cancel()
-                if self.autoSubmit && final && !self.busy && text != self.lastSubmittedTranscript && !text.isEmpty {
+                if self.autoSubmit && final && !self.busy && !self.warmingModel && text != self.lastSubmittedTranscript && !text.isEmpty {
                     self.lastSubmittedTranscript = text
                     self.send(text)
                 } else if self.autoSubmit && !final {
                     self.debounce = Task {
                         do { try await Task.sleep(nanoseconds: 2_000_000_000) }
                         catch { return }
-                        guard self.listening, self.autoSubmit, !self.busy,
+                        guard self.listening, self.autoSubmit, !self.busy, !self.warmingModel,
                               text != self.lastSubmittedTranscript, !text.isEmpty else { return }
                         self.lastSubmittedTranscript = text
                         self.send(text)
@@ -247,6 +277,13 @@ struct LabView: View {
         VStack(alignment: .leading, spacing: 10) {
             if state.demo { Label("Demo mode · responses are simulated", systemImage: "play.rectangle").foregroundStyle(.orange) }
             else { Label("\(state.provider.rawValue) · \(state.model)", systemImage: state.provider == .local ? "desktopcomputer" : "cloud").font(.caption).foregroundStyle(.secondary) }
+            HStack {
+                Picker("Response", selection: $state.responseProfile) {
+                    ForEach(ResponseProfile.allCases) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.segmented).disabled(state.busy)
+                if state.warmingModel { ProgressView().controlSize(.small) }
+            }
+            if state.warmingModel { Text(state.localModelStatus).font(.caption).foregroundStyle(.secondary) }
             if let error = state.requestError {
                 VStack(alignment: .leading, spacing: 4) {
                     Label("Request failed", systemImage: "exclamationmark.triangle").font(.headline)
@@ -282,7 +319,7 @@ struct LabView: View {
                 .accessibilityLabel("Practice question")
             HStack {
                 Button("Send question") { state.send() }.keyboardShortcut(.return, modifiers: .command)
-                    .disabled(state.busy || state.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(state.busy || state.warmingModel || state.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 if state.busy { Button("Stop response") { state.cancel() } }
                 Spacer()
                 Button("Clear chat") { state.messages = [] }.disabled(state.busy)
@@ -357,16 +394,20 @@ struct LabView: View {
             Text("Hide keeps the app and current conversation running. Use the Math menu-bar icon to bring it back. Command-D and Command-R already perform actions in many apps. Shortcuts work only while this app is running and the current environment allows them.")
                 .font(.caption).foregroundStyle(.secondary)
             Divider()
-            Toggle("Demo mode (no network requests)", isOn: $state.demo).disabled(state.busy)
+            Toggle("Demo mode (no network requests)", isOn: $state.demo).disabled(state.busy || state.warmingModel)
             Picker("Provider", selection: $state.provider) {
                 ForEach(ModelProvider.allCases) { Text($0.rawValue).tag($0) }
-            }.disabled(state.busy).onChange(of: state.provider) { _, provider in
+            }.disabled(state.busy || state.warmingModel).onChange(of: state.provider) { _, provider in
                 state.messages = []
                 state.model = provider == .local ? "qwen3.5:4b" : ""
                 state.status = "Ready · \(provider.rawValue)"
             }
-            TextField("Model ID", text: $state.model).disabled(state.busy)
+            TextField("Model ID", text: $state.model).disabled(state.busy || state.warmingModel)
             if state.provider == .local {
+                Text(state.localModelStatus).font(.caption).foregroundStyle(.secondary)
+                Button(state.warmingModel ? "Preparing model…" : "Prepare local model") { state.prepareLocalModel() }
+                    .disabled(state.busy || state.warmingModel || state.demo)
+                Text("Fast skips extended reasoning and keeps simple answers short. Reasoning takes longer and is available for harder math. Speed and accuracy can differ; check important answers.").font(.caption).foregroundStyle(.secondary)
                 Text("Qwen 3.5 4B runs on this Mac through Ollama. No API key or inference credits are required. Start the local server before sending a question.")
                 Text("Local mode sends text only to 127.0.0.1:11434. The Hugging Face token is never attached to local requests.").font(.caption).foregroundStyle(.secondary)
             } else {
@@ -457,6 +498,7 @@ extension LabState {
         statusMenu.addItem(withTitle: "Quit Research Overlay", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         item.menu = statusMenu
         statusItem = item
+        state.prepareLocalModel()
     }
     private func replaceWindow(mode: AssistantWindowMode) {
         // nonactivatingPanel must be chosen at construction time. Recreate the
