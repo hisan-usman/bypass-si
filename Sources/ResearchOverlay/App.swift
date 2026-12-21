@@ -257,8 +257,12 @@ struct LabView: View {
                         ForEach(state.messages) { message in
                             VStack(alignment: .leading, spacing: 5) {
                                 Text(message.role == "user" ? "QUESTION" : "ASSISTANT").font(.caption.bold()).foregroundStyle(.secondary)
-                                Text(message.content.isEmpty ? "\(state.generationPhase) · \(state.generationSeconds)s" : message.content)
-                                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                                if message.role == "assistant", !message.content.isEmpty {
+                                    FormattedAnswer(source: message.content)
+                                } else {
+                                    Text(message.content.isEmpty ? "\(state.generationPhase) · \(state.generationSeconds)s" : message.content)
+                                        .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                                }
                             }.padding(12).background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10)).id(message.id)
                         }
                     }

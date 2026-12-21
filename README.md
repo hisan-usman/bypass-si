@@ -11,3 +11,7 @@ Start/stop system audio and transcribe short English segments on-device. Grant S
 ## Window controls
 
 Utility panel and Standard window modes, configurable D/R shortcuts, Keep on top, menu-bar recovery, and experimental capture checks are available. Capture exclusion is not guaranteed.
+
+## Answer formatting
+
+Native Markdown/common-math presentation preserves source answers and literal code. Right-click to copy the readable or original form.
