@@ -38,6 +38,7 @@ struct Observation: Codable, Identifiable {
     @Published var result = "Visible"
     @Published var notes = ""
     @Published var observations: [Observation] = []
+    let lockdownStudy = LockdownStudy()
     @Published var windowMode = AssistantWindowMode(rawValue: UserDefaults.standard.string(forKey: "assistantWindowMode") ?? "") ?? .utilityPanel {
         didSet {
             UserDefaults.standard.set(windowMode.rawValue, forKey: "assistantWindowMode")
@@ -86,6 +87,7 @@ struct Observation: Codable, Identifiable {
         generationSeconds = 0
         generationPhase = "Starting request"
         status = "Starting request · 0s"
+        DiagnosticLog.record("request_started", fields: ["request_id": requestID, "provider": provider.rawValue])
         generationClock = Task {
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
@@ -107,6 +109,7 @@ struct Observation: Codable, Identifiable {
                     try await ChatClient.stream(provider: provider, token: token, model: model, messages: history, onPhase: { phase in
                         if self.generationPhase != phase {
                             self.generationPhase = phase
+                            DiagnosticLog.record("request_phase", fields: ["request_id": requestID, "phase": phase])
                         }
                         self.status = "\(phase) · \(self.generationSeconds)s"
                     }) { delta in
@@ -115,11 +118,14 @@ struct Observation: Codable, Identifiable {
                 }
                 guard messages.first(where: { $0.id == reply.id })?.content.isEmpty == false else { throw ChatFailure.malformed }
                 status = String(format: "Completed in %.1f seconds", Date().timeIntervalSince(started))
+                DiagnosticLog.record("request_completed", fields: ["request_id": requestID, "seconds": Date().timeIntervalSince(started)])
             } catch {
                 if Task.isCancelled || (error as? URLError)?.code == .cancelled { status = "Stopped. You can retry the question." }
                 else if (error as? URLError)?.code == .timedOut { status = "Request timed out. Check the model server and retry; any partial answer is retained." }
                 else { status = error.localizedDescription }
                 if !Task.isCancelled && (error as? URLError)?.code != .cancelled { requestError = status }
+                DiagnosticLog.record("request_failed", fields: ["request_id": requestID, "provider": selectedProvider.rawValue,
+                    "cancelled": Task.isCancelled, "error_code": (error as NSError).code, "error_domain": (error as NSError).domain])
                 if messages.first(where: { $0.id == reply.id })?.content.isEmpty == true {
                     messages.removeAll { $0.id == reply.id || $0.id == question.id }
                     if prompt.isEmpty { prompt = text }
@@ -229,6 +235,7 @@ struct LabView: View {
                 assistant.tabItem { Label("Assistant", systemImage: "bubble.left.and.bubble.right") }
                 configuration.tabItem { Label("Model", systemImage: "slider.horizontal.3") }
                 capture.tabItem { Label("Capture checks", systemImage: "display") }
+                LockdownStudyView(study: state.lockdownStudy).tabItem { Label("Research", systemImage: "checklist") }
             }
             Text(state.status).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
                 .lineLimit(3).frame(maxWidth: .infinity, alignment: .leading)
@@ -415,6 +422,7 @@ extension LabState {
         editItem.submenu = editMenu
         NSApp.mainMenu = menu
         replaceWindow(mode: state.windowMode)
+        DiagnosticLog.record("application_started")
         for (notification, name) in [(NSApplication.didHideNotification, "application_hidden"),
                                      (NSApplication.didUnhideNotification, "application_unhidden"),
                                      (NSApplication.didResignActiveNotification, "application_deactivated"),
@@ -465,6 +473,7 @@ extension LabState {
         if let frame { replacement.setFrame(frame, display: false) } else { replacement.center() }
         window = replacement
         state.window = replacement
+        DiagnosticLog.record("window_mode_selected", fields: ["mode": mode.rawValue])
         showAssistant()
     }
     private func configureShortcuts(_ modifiers: ShortcutModifiers) {
@@ -485,6 +494,11 @@ extension LabState {
         recordWindowEvent("window_hide_requested")
     }
     private func recordWindowEvent(_ event: String) {
+        DiagnosticLog.record(event, fields: ["window_visible": window?.isVisible ?? false,
+            "window_key": window?.isKeyWindow ?? false, "app_hidden": NSApp.isHidden,
+            "on_active_space": window?.isOnActiveSpace ?? false, "app_active": NSApp.isActive,
+            "window_mode": state.windowMode.rawValue,
+            "frontmost_pid": NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1])
     }
     func windowDidResignKey(_ notification: Notification) { recordWindowEvent("window_lost_keyboard_focus") }
     func windowDidBecomeKey(_ notification: Notification) { recordWindowEvent("window_gained_keyboard_focus") }
@@ -499,6 +513,7 @@ extension LabState {
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationWillTerminate(_ notification: Notification) {
+        DiagnosticLog.record("application_terminating")
         for observer in lifecycleObservers { NotificationCenter.default.removeObserver(observer) }
         shortcuts.unregister()
     }

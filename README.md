@@ -15,3 +15,7 @@ Utility panel and Standard window modes, configurable D/R shortcuts, Keep on top
 ## Answer formatting
 
 Native Markdown/common-math presentation preserves source answers and literal code. Right-click to copy the readable or original form.
+
+## Diagnostics
+
+Metadata-only lifecycle/request logs and optional compatibility observations are available. They do not log question, answer, audio, or credential content. Export observations before quit.
