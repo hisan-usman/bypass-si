@@ -6,7 +6,7 @@ Bypass puts a small AI assistant alongside your work: ask a question, transcribe
 
 The primary goal is a practical companion for meetings, conversations, interview preparation, and study. The project began as an assessment-security research prototype; that research is now a secondary, optional part of the app.
 
-Bypass is an independent project maintained by **M Hisan Usman**. It is not affiliated with, endorsed by, or derived from Cluely. The application code is [MIT licensed](LICENSE); downloaded runtimes and models retain their own licenses.
+Bypass is an independent project maintained by **M Hisan Usman**. It is not affiliated with, endorsed by, or derived from Cluely. The application code is licensed under the [Apache License, Version 2.0](LICENSE); downloaded runtimes and models retain their own licenses.
 
 ## What works today
 
@@ -102,3 +102,34 @@ The offline suite covers formatting, window configuration, streaming events, and
 ## Roadmap
 
 Improve meeting-session continuity, summaries and exports, context controls, accessibility, setup/release packaging, and model selection. Keep local inference and an understandable privacy model central as the app grows.
+
+## License and attribution
+
+The application code is licensed under Apache 2.0. See [LICENSE](LICENSE) and
+[NOTICE](NOTICE), which identifies M Hisan Usman and the project repository.
+Redistribution must comply with Apache 2.0, including its applicable license,
+change-notice, and attribution requirements. Downloaded models and runtimes
+retain their own licenses.
+
+## Citation
+
+If Bypass supports your research, publication, presentation, or demonstration,
+please cite the project and link to this repository. This is a citation request,
+not an additional condition of the Apache 2.0 license.
+
+Suggested citation:
+
+> M Hisan Usman. *Bypass* [Computer software].
+> https://github.com/hisan-usman/bypass-si
+
+For reproducibility, include the release version or full commit SHA you used
+and your access date.
+
+```bibtex
+@software{usman_bypass,
+  author = {{M Hisan Usman}},
+  title = {Bypass},
+  url = {https://github.com/hisan-usman/bypass-si},
+  note = {Specify the release version or commit SHA and access date used}
+}
+```
